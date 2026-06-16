@@ -220,6 +220,60 @@ class SearchView(discord.ui.View):
         self.room_state = room_state if room_state is not None else {}
         self.room_view = room_view   # reference pro update embed po rozsvícení
         self.searched = False
+        self._add_corpse_buttons()
+
+    def _add_corpse_buttons(self):
+        """Přidá tlačítko 'Prohledat tělo' pro každou mrtvolu v místnosti."""
+        corpses = self.room_state.get("corpses", [])
+        for idx, corpse in enumerate(corpses):
+            btn = discord.ui.Button(
+                label=f"🔎 Prohledat tělo — {corpse['name']}",
+                style=discord.ButtonStyle.secondary,
+                custom_id=f"lab2_search_corpse_{idx}",
+            )
+            btn.callback = self._make_corpse_callback(idx)
+            self.add_item(btn)
+
+    def _make_corpse_callback(self, idx: int):
+        async def callback(interaction: discord.Interaction):
+            if interaction.user.id != self.member.id:
+                await interaction.response.send_message("*Tohle není tvoje akce.*", ephemeral=True)
+                return
+
+            corpses = self.room_state.get("corpses", [])
+            if idx >= len(corpses):
+                await interaction.response.send_message("*Tělo už tu není.*", ephemeral=True)
+                return
+
+            corpse = corpses[idx]
+            loot = corpse.get("inventory", [])
+
+            if corpse.get("looted") or not loot:
+                corpse["looted"] = True
+                desc = (
+                    f"*Skloníš se k tělu hráče **{corpse['name']}**. Je studené a nehybné.*\n\n"
+                    "Někdo už ho prohledal — nic cenného u sebe nemá."
+                )
+            else:
+                state = get_state(self.game_id, self.member)
+                for iid in loot:
+                    state.inventory.append(iid)
+                found = ", ".join(f"{ITEMS[i]['emoji']} {ITEMS[i]['name']}" for i in loot)
+                corpse["inventory"] = []
+                corpse["looted"] = True
+                desc = (
+                    f"*Prohledáš tělo hráče **{corpse['name']}**...*\n\n"
+                    f"U těla jsi našel: {found}\n\n"
+                    "Předměty sis vzal."
+                )
+
+            embed = discord.Embed(
+                title="💀 Prohledání těla",
+                description=desc,
+                color=0x8B0000,
+            )
+            await interaction.response.edit_message(embed=embed, view=self)
+        return callback
 
     @discord.ui.button(label="🔍 Prohledat místnost", style=discord.ButtonStyle.primary, custom_id="lab2_search_room")
     async def search_btn(self, interaction: discord.Interaction, button: discord.ui.Button):

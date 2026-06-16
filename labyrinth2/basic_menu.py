@@ -211,6 +211,22 @@ class KillView(discord.ui.View):
         self.room_view.players = [p for p in self.room_view.players if p.id != self.victim.id]
         button.disabled = True
 
+        # ── Mrtvola zůstává ležet v místnosti ────────────────────────────────
+        # Ukládá se do sdíleného stavu místnosti (room_state), takže ji uvidí
+        # i skupina, která do místnosti přijde později. Předměty oběti spadnou
+        # na tělo a dají se z něj sebrat. Tělo zůstává i po vyloupení
+        # (připraveno pro budoucí mechaniku oživení).
+        dropped = list(victim_state.inventory)
+        corpses = self.room_view.room_state.setdefault("corpses", [])
+        corpses.append({
+            "user_id": self.victim.id,
+            "name": self.victim.display_name,
+            "looted": False,
+            "inventory": dropped,
+        })
+        victim_state.inventory = []
+        victim_state.equipped = None
+
         await interaction.response.edit_message(
             embed=discord.Embed(
                 title="✅ Hotovo",
@@ -232,6 +248,31 @@ class KillView(discord.ui.View):
                 color=0x8B0000,
             ))
 
+        # Aktualizuj hlavní embed místnosti (nový počet hráčů + mrtvola na zemi)
+        if self.room_view.message:
+            try:
+                await self.room_view.message.edit(
+                    embed=self.room_view._create_embed(), view=self.room_view
+                )
+            except discord.HTTPException:
+                pass
+
+    @discord.ui.button(label="Přehodnotit", style=discord.ButtonStyle.secondary,
+                       custom_id="lab2_dm_cancel")
+    async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.murderer.id:
+            await interaction.response.send_message("*Tohle není tvoje akce.*", ephemeral=True)
+            return
+        await interaction.response.edit_message(
+            embed=discord.Embed(
+                title="👁️ Přehodnotil jsi to",
+                description="*Tentokrát jsi nechal oběť žít...*",
+                color=0x2B2D31,
+            ),
+            view=None,
+        )
+
+
 async def _escape_broadcast(interaction: discord.Interaction, game_id: str, escaped_player):
     """Broadcastuje útěk hráče do všech vláken hry."""
     from .thread_manager import game_threads
@@ -249,16 +290,3 @@ async def _escape_broadcast(interaction: discord.Interaction, game_id: str, esca
             await thread.send(embed=embed)
         except Exception:
             pass
-
-
-    @discord.ui.button(label="Přehodnotit", style=discord.ButtonStyle.secondary,
-                       custom_id="lab2_dm_cancel")
-    async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.edit_message(
-            embed=discord.Embed(
-                title="👁️ Přehodnotil jsi to",
-                description="*Tentokrát jsi nechal oběť žít...*",
-                color=0x2B2D31,
-            ),
-            view=None,
-        )

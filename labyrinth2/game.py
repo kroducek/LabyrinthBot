@@ -12,7 +12,10 @@ from collections import Counter
 
 from .player_state import init_game
 from .basic_menu import BasicMenuView, check_and_send_kill_prompt
-from .thread_manager import create_thread, move_group_to_room, archive_thread
+from .thread_manager import (
+    create_thread, move_group_to_room, archive_thread,
+    add_players_to_thread, rekey_thread,
+)
 from .rooms import get_random_room_id, get_room_data, get_unique_room_ids
 
 ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -185,6 +188,13 @@ class RoomView(discord.ui.View):
             neighbor = neighbor_in_direction(self.room_name, d)
             dir_lines.append(f"{DIRECTION_EMOJI[d]} **{DIRECTION_LABEL[d]}** → `{neighbor}`")
         embed.add_field(name="🧭 Východy", value="\n".join(dir_lines), inline=False)
+
+        # Mrtvoly ležící v místnosti (sdílený stav místnosti)
+        corpses = self.room_state.get("corpses", [])
+        if corpses:
+            body_line = "\n".join(f"💀 **{c['name']}** — leží nehybně na zemi" for c in corpses)
+            embed.add_field(name="Na zemi leží", value=body_line, inline=False)
+
         return embed
 
     def _waiting_embed(self) -> discord.Embed:
@@ -243,9 +253,22 @@ class RoomView(discord.ui.View):
 
     def apply_roll_and_show_doors(self, rolls: list[int]):
         available = get_available_directions(self.room_name, self.map_rows, self.map_cols)
-        caps = rolls[:len(available)]
-        while len(caps) < len(available):
+        n_doors = len(available)
+
+        # Kapacita dveří z hodů (jeden hod = jedny dveře), doplň na počet dveří
+        caps = list(rolls[:n_doors])
+        while len(caps) < n_doors:
             caps.append(1)
+
+        # GARANCE proti softlocku: součet kapacit musí pokrýt VŠECHNY hráče,
+        # jinak by zbylí hráči neměli kam jít a místnost by se nikdy nevyřešila.
+        # Případný deficit rozdělíme round-robin mezi dveře.
+        deficit = len(self.players) - sum(caps)
+        i = 0
+        while deficit > 0:
+            caps[i % n_doors] += 1
+            deficit -= 1
+            i += 1
 
         self.directions = list(zip(available, caps))
 
@@ -318,6 +341,7 @@ class RoomView(discord.ui.View):
                 groups.setdefault(d, []).append(player)
 
             original_players = list(self.players)
+            thread_reused = False  # převzalo původní vlákno některá podskupina?
 
             for chosen_dir, subgroup in groups.items():
                 next_room_name = neighbor_in_direction(self.room_name, chosen_dir)
@@ -325,8 +349,17 @@ class RoomView(discord.ui.View):
                 # Zkontroluj jestli v cílové místnosti už někdo je → merge
                 existing_view = game_active_rooms.get(self.game_id, {}).get(next_room_name)
                 if existing_view is not None:
-                    # Přidej hráče do existujícího RoomView (in-place → BasicMenuView se sync automaticky)
+                    # MERGE — připoj podskupinu do existující místnosti
+                    dest_old_players = list(existing_view.players)
                     existing_view.players.extend(subgroup)
+
+                    # Discord: přidej hráče do cílového vlákna + přemapuj klíč skupiny
+                    await add_players_to_thread(existing_view.thread, subgroup)
+                    rekey_thread(
+                        self.game_id, dest_old_players,
+                        existing_view.players, existing_view.thread,
+                    )
+
                     mentions = " ".join(p.mention for p in subgroup)
                     await existing_view.send_target.send(
                         f"{mentions}\n"
@@ -351,6 +384,11 @@ class RoomView(discord.ui.View):
                     to_room=next_room_name,
                     direction_label=DIRECTION_LABEL[chosen_dir],
                 )
+                # Pokud move_group_to_room vrátil přímo naše původní vlákno,
+                # znamená to, že celá skupina šla jedním směrem do prázdné
+                # místnosti a vlákno se jen přejmenovalo → nearchivovat.
+                if new_thread is self.thread:
+                    thread_reused = True
 
                 next_view = RoomView(
                     players=subgroup,
@@ -377,6 +415,12 @@ class RoomView(discord.ui.View):
                     new_thread, next_view.game_id,
                     next_view.players, next_view.room_name, next_view,
                 )
+
+            # Pokud původní vlákno nepřevzala žádná podskupina (skupina se
+            # rozdělila nebo celá splynula s jinou), nikdo v něm nezůstal →
+            # archivuj ho, ať se vlákna nehromadí.
+            if not thread_reused:
+                await archive_thread(self.game_id, original_players, self.room_name)
 
         return callback
 

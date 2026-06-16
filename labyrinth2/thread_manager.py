@@ -104,6 +104,29 @@ async def move_group_to_room(
     return new_thread
 
 
+async def add_players_to_thread(thread: Optional[discord.Thread], players: list[discord.Member]):
+    """Přidá hráče jako členy vlákna (při merge skupin do existující místnosti)."""
+    if thread is None:
+        return
+    for p in players:
+        try:
+            await thread.add_user(p)
+        except discord.HTTPException:
+            pass
+
+
+def rekey_thread(game_id: str, old_players: list[discord.Member],
+                 new_players: list[discord.Member], thread: discord.Thread):
+    """Přemapuje vlákno ze starého klíče skupiny na nový (po merge/rozšíření skupiny).
+
+    Drží game_threads konzistentní — jinak by zůstal viset starý klíč
+    a _escape_broadcast by mohl posílat do nesprávných/archivovaných vláken.
+    """
+    threads = game_threads.setdefault(game_id, {})
+    threads.pop(_group_key(old_players), None)
+    threads[_group_key(new_players)] = thread
+
+
 async def archive_thread(game_id: str, players: list[discord.Member], room_name: str):
     """Archivuje vlákno skupiny po opuštění místnosti."""
     key = _group_key(players)
