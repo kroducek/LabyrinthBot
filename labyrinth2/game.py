@@ -10,7 +10,7 @@ import discord
 import random
 from collections import Counter
 
-from .player_state import init_game
+from .player_state import init_game, set_escape_code_length
 from .basic_menu import BasicMenuView, check_and_send_kill_prompt
 from .thread_manager import (
     create_thread, move_group_to_room, archive_thread,
@@ -57,6 +57,20 @@ def generate_room_map(game_id: str, rows: int, cols: int) -> dict[str, str]:
     for coord in non_corner:
         if coord not in room_map:
             room_map[coord] = get_random_room_id(exclude_hub=True)
+
+    # Garantuj aspoň jednu svatyni (zdroj částí únikového kódu) a podle počtu
+    # svatyní nastav délku kódu — sebráním všech částí jde kód složit celý.
+    shrine_coords = [c for c, rid in room_map.items() if rid == "abandoned_shrine"]
+    if not shrine_coords:
+        candidates = [
+            c for c in non_corner
+            if room_map[c] not in get_unique_room_ids() and room_map[c] != "start_room"
+        ]
+        if candidates:
+            forced = random.choice(candidates)
+            room_map[forced] = "abandoned_shrine"
+            shrine_coords = [forced]
+    set_escape_code_length(game_id, max(len(shrine_coords), 1))
 
     game_room_map[game_id] = room_map
     game_room_state[game_id] = {}

@@ -180,6 +180,44 @@ ROOM_ACTIONS: dict[str, list[dict]] = {
             "reward_text": "Zasadíš ránu do kmene stromu. Třísky létají na všechny strany...\n\n🪵 Získal jsi **3× Dřevo**!",
         },
     ],
+    "abandoned_shrine": [
+        {
+            "id": "offer_coin",
+            "label": "🪙 Položit minci na oltář",
+            "requires_item": "gold_coin",
+            "requires_item_count": 1,
+            "consume_item": True,
+            "progress_key": "shrine_offering",
+            "progress_max": 1,
+            "reward_item": None,
+            "reward_count": 0,
+            "reward_text": (
+                "Položíš zlatou minci do prázdné obětní misky. Oltář zhltne tvou obětinu "
+                "a v místnosti se rozhostí napjaté ticho. Něco se probouzí..."
+            ),
+        },
+        {
+            "id": "light_shrine",
+            "label": "🔥 Zažehnout obětní ohně",
+            "requires_progress_key": "shrine_offering",
+            "requires_progress_value": 1,
+            "requires_progress_hint": "Nejdřív polož obětinu na oltář",
+            "requires_equipped_tag": "světlo",
+            "requires_equipped_hint": "Vyžaduje vybavené světlo (lucerna/zapalovač)",
+            "one_time": True,
+            "progress_key": "lit",          # rozsvítí svatyni → změní popis (description_lit)
+            "progress_max": 1,
+            "reward_item": None,
+            "reward_count": 0,
+            "reward_text": (
+                "Zažehneš obětní ohně. Plameny vyšlehnou rudým světlem a oči soch se rozžhaví. "
+                "Kamenné hlavy se pomalu otáčejí tvým směrem — jako by ožily a pozorovaly tě.\n\n"
+                "Na podstavci se odkryl vytesaný číselný symbol."
+            ),
+            "triggers_room_update": True,   # přepíše hlavní embed na description_lit
+            "triggers_code_reveal": True,   # odhalí jednu část únikového kódu
+        },
+    ],
     "exit_room": [
         {
             "id": "refuel_generator",
@@ -194,17 +232,80 @@ ROOM_ACTIONS: dict[str, list[dict]] = {
             "progress_max": 3,
         },
         {
-            "id": "open_exit",
-            "label": "🚪 Spustit generátor a otevřít dveře",
+            "id": "open_gate",
+            "label": "🚪 Spustit generátor a otevřít bránu",
             "requires_progress_key": "generator_fuel",
             "requires_progress_value": 3,
+            "requires_progress_hint": "Generátor potřebuje palivo",
+            "one_time": True,
+            "progress_key": "lit",   # 'lit' = brána je otevřená → description_lit
+            "progress_max": 1,
             "reward_item": None,
             "reward_count": 0,
-            "reward_text": "Generátor zahřmí a zábleskne. Těžké kovové dveře se pomalu otevírají...\n\n**Svoboda je na dosah.**",
-            "triggers_escape": True,
+            "reward_text": (
+                "Generátor zaburácí a naskočí. Těžká kovová brána se s rachotem otevírá dokořán...\n\n"
+                "Cestu ven ale blokuje **elektronický zámek** — musíš zadat únikový kód."
+            ),
+            "triggers_room_update": True,
+        },
+        {
+            "id": "enter_code",
+            "label": "🔢 Zadat kód do zámku",
+            "requires_progress_key": "lit",
+            "requires_progress_value": 1,
+            "requires_progress_hint": "Nejdřív otevři bránu",
+            "opens_code_modal": True,   # místo běžné akce otevře modal pro zadání kódu
         },
     ],
 }
+
+
+class CodeLockModal(discord.ui.Modal, title="🔢 Elektronický zámek"):
+    """Modal pro zadání únikového číselného kódu u východu."""
+
+    code_input = discord.ui.TextInput(
+        label="Zadej únikový kód",
+        placeholder="např. 4729",
+        required=True,
+        min_length=1,
+        max_length=12,
+    )
+
+    def __init__(self, game_id: str, member: discord.Member, room_view=None):
+        super().__init__()
+        self.game_id = game_id
+        self.member = member
+        self.room_view = room_view
+
+    async def on_submit(self, interaction: discord.Interaction):
+        from .player_state import check_escape_code, code_progress_str
+
+        guess = str(self.code_input.value)
+
+        if check_escape_code(self.game_id, guess):
+            embed = discord.Embed(
+                title="🚨 ÚTĚK!",
+                description=(
+                    f"**{interaction.user.display_name}** zadal správný kód!\n\n"
+                    "Zámek cvakne, kontrolka zezelená a kovové dveře se otevírají dokořán.\n\n"
+                    f"*{interaction.user.display_name} úspěšně utekl z labyrintu!*"
+                ),
+                color=0xFFD700,
+            )
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            # Oznam útěk do všech vláken hry
+            from .basic_menu import _escape_broadcast
+            await _escape_broadcast(interaction, self.game_id, interaction.user)
+        else:
+            embed = discord.Embed(
+                title="⛔ Špatný kód",
+                description=(
+                    "Zámek zabliká červeně a ostře pípne. Tohle není ten správný kód.\n\n"
+                    f"*Tobě zatím známá podoba kódu: `{code_progress_str(self.game_id)}`*"
+                ),
+                color=0x8B0000,
+            )
+            await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 class SearchView(discord.ui.View):
@@ -388,7 +489,8 @@ class SearchView(discord.ui.View):
                 cur = self.room_state.get(req_prog_key, 0)
                 if cur < req_prog_val:
                     enabled = False
-                    hint = f"Generátor potřebuje palivo ({cur}/{req_prog_val})"
+                    default_hint = f"Potřeba {req_prog_key} ({cur}/{req_prog_val})"
+                    hint = action.get("requires_progress_hint", default_hint)
 
             label = action["label"] if enabled else f"🔒 {action['label'].lstrip('🛢️🚪🪓📦🔦👁️🔫').strip()} — {hint}"
             btn = discord.ui.Button(
@@ -404,6 +506,14 @@ class SearchView(discord.ui.View):
         async def callback(interaction: discord.Interaction):
             if interaction.user.id != self.member.id:
                 await interaction.response.send_message("*Tohle není tvoje akce.*", ephemeral=True)
+                return
+
+            # Speciální akce: otevři modal pro zadání únikového kódu.
+            # send_modal MUSÍ být první odpověď na interakci → řeš dřív než cokoli jiného.
+            if action.get("opens_code_modal"):
+                await interaction.response.send_modal(
+                    CodeLockModal(self.game_id, self.member, room_view=self.room_view)
+                )
                 return
 
             state = get_state(self.game_id, self.member)
@@ -438,6 +548,19 @@ class SearchView(discord.ui.View):
                     reward_text = action["reward_text"]
             else:
                 reward_text = action["reward_text"]
+
+            # Odhalení části únikového kódu (svatyně)
+            if action.get("triggers_code_reveal"):
+                from .player_state import reveal_next_code_part, code_progress_str
+                part = reveal_next_code_part(self.game_id)
+                if part is not None:
+                    _pos, digit = part
+                    reward_text += (
+                        f"\n\n🔢 Odhalil jsi část únikového kódu: **{digit}**\n"
+                        f"Známá podoba kódu: `{code_progress_str(self.game_id)}`"
+                    )
+                else:
+                    reward_text += "\n\n🔢 Tato svatyně už nemá co odhalit — kód je kompletní."
 
             embed = discord.Embed(
                 title=action["label"],

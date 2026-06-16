@@ -22,7 +22,16 @@ ROOMS = {
     "abandoned_shrine": {
         "id": "abandoned_shrine",
         "name": "Opuštěná svatyně",
-        "description": "Stěny jsou lemovány starými rozbitými sochami. Zem je pokryta prachem a rozbitým sklem.",
+        "description": (
+            "Stěny lemují staré rozbité sochy se sklopenými hlavami. Zem pokrývá prach a střepy skla. "
+            "Uprostřed stojí kamenný oltář s prázdnou obětní miskou, kolem dokola zhaslé obětní ohně. "
+            "Sochy mlčí — ale máš pocit, že ta místnost od tebe něco chce."
+        ),
+        "description_lit": (
+            "Obětní ohně plápolají rudým světlem. Oči soch se rozžhavily a teď jako by tě pozorovaly — "
+            "kamenné hlavy se natočily tvým směrem. Působí náhle živě a děsivě. "
+            "Na podstavci se odkryl vytesaný číselný symbol."
+        ),
         "spawn_weight": 50,
     },
     "plant_room": {
@@ -35,7 +44,15 @@ ROOMS = {
     "exit_room": {
         "id": "exit_room",
         "name": "Strojovna úniku",
-        "description": "Uprostřed místnosti stojí starý rezavý generátor obrostlý kabely. Vedle něj se tyčí masivní kovové dveře s elektrickým zámkem. Na generátoru svítí červená kontrolka — palivová nádrž je prázdná.",
+        "description": (
+            "Uprostřed místnosti stojí starý rezavý generátor obrostlý kabely. Vedle něj se tyčí "
+            "masivní kovové dveře s elektrickým zámkem. Na generátoru svítí červená kontrolka — "
+            "palivová nádrž je prázdná."
+        ),
+        "description_lit": (
+            "Generátor hučí na plné obrátky a brána je dokořán. Cestu ven ale blokuje "
+            "**elektronický zámek s číselnou klávesnicí** — vyžaduje únikový kód."
+        ),
         "spawn_weight": 0,    # nespawnuje náhodně — přiřazuje se explicitně jako unique
         "unique": True,       # v celé mapě může být nejvýše jedna
     },
