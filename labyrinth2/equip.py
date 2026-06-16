@@ -4,7 +4,7 @@ Mechanika equipování předmětů z inventáře.
 """
 
 import discord
-from .player_state import get_state
+from .player_state import get_state, is_alive
 from .items import ITEMS
 
 
@@ -45,6 +45,10 @@ class InventoryView(discord.ui.View):
         async def callback(interaction: discord.Interaction):
             if interaction.user.id != self.member.id:
                 await interaction.response.send_message("*Tohle není tvůj inventář.*", ephemeral=True)
+                return
+
+            if not is_alive(self.game_id, self.member):
+                await interaction.response.send_message("*Jsi mrtvý — výbavu už nepoužiješ.*", ephemeral=True)
                 return
 
             state = get_state(self.game_id, self.member)

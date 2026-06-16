@@ -5,7 +5,7 @@ Definice předmětů a hledací mechanika.
 
 import discord
 import random
-from .player_state import get_state
+from .player_state import get_state, is_alive
 
 # ── Definice předmětů ────────────────────────────────────────────────────────
 
@@ -126,8 +126,9 @@ ROOM_ACTIONS: dict[str, list[dict]] = {
                 {"id": "canister",   "count": 3},
                 {"id": "lantern",    "count": 1},
                 {"id": "gun",        "count": 1},
+                {"id": "gold_coin",  "count": 3},
             ],
-            "reward_text": "Otevřeš těžké okované víko. Uvnitř leží kanystry, baterka a pistole.\n\n🛢️ 3× Kanystr  🪔 Lucerna  🔫 Pistole",
+            "reward_text": "Otevřeš těžké okované víko. Uvnitř leží kanystry, baterka, pistole a hrst zlatých mincí.\n\n🛢️ 3× Kanystr  🪔 Lucerna  🔫 Pistole  🪙 3× Zlatá mince",
         },
     ],
     "dark_corridor": [
@@ -341,6 +342,10 @@ class SearchView(discord.ui.View):
                 await interaction.response.send_message("*Tohle není tvoje akce.*", ephemeral=True)
                 return
 
+            if not is_alive(self.game_id, self.member):
+                await interaction.response.send_message("*Jsi mrtvý — tělo už neprohledáš.*", ephemeral=True)
+                return
+
             corpses = self.room_state.get("corpses", [])
             if idx >= len(corpses):
                 await interaction.response.send_message("*Tělo už tu není.*", ephemeral=True)
@@ -380,6 +385,10 @@ class SearchView(discord.ui.View):
     async def search_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.member.id:
             await interaction.response.send_message("*Tohle není tvoje akce.*", ephemeral=True)
+            return
+
+        if not is_alive(self.game_id, self.member):
+            await interaction.response.send_message("*Jsi mrtvý — mrtví už nehledají.*", ephemeral=True)
             return
 
         if self.searched:
@@ -506,6 +515,10 @@ class SearchView(discord.ui.View):
         async def callback(interaction: discord.Interaction):
             if interaction.user.id != self.member.id:
                 await interaction.response.send_message("*Tohle není tvoje akce.*", ephemeral=True)
+                return
+
+            if not is_alive(self.game_id, self.member):
+                await interaction.response.send_message("*Jsi mrtvý — mrtví už nejednají.*", ephemeral=True)
                 return
 
             # Speciální akce: otevři modal pro zadání únikového kódu.

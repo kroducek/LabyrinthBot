@@ -10,7 +10,7 @@ import discord
 import random
 from collections import Counter
 
-from .player_state import init_game, set_escape_code_length
+from .player_state import init_game, set_escape_code_length, is_alive
 from .basic_menu import BasicMenuView, check_and_send_kill_prompt
 from .thread_manager import (
     create_thread, move_group_to_room, archive_thread,
@@ -246,6 +246,9 @@ class RoomView(discord.ui.View):
         if interaction.user not in self.players:
             await interaction.response.send_message("*Nejsi v této místnosti.*", ephemeral=True)
             return
+        if not is_alive(self.game_id, interaction.user):
+            await interaction.response.send_message("*Jsi mrtvý — mrtví už nejednají.*", ephemeral=True)
+            return
 
         self.remove_item(button)
         await interaction.response.edit_message(view=self)
@@ -301,6 +304,10 @@ class RoomView(discord.ui.View):
         async def callback(interaction: discord.Interaction):
             if interaction.user not in self.players:
                 await interaction.response.send_message("*Nejsi v této místnosti.*", ephemeral=True)
+                return
+
+            if not is_alive(self.game_id, interaction.user):
+                await interaction.response.send_message("*Jsi mrtvý — mrtví už nejednají.*", ephemeral=True)
                 return
 
             if interaction.user.id in self.choices:
@@ -456,6 +463,9 @@ class DiceView(discord.ui.View):
             await interaction.response.send_message(
                 "*Kostky drží někdo jiný!*", ephemeral=True
             )
+            return
+        if not is_alive(self.room_view.game_id, interaction.user):
+            await interaction.response.send_message("*Jsi mrtvý — mrtví už nejednají.*", ephemeral=True)
             return
 
         rolls = [random.randint(1, self.sides) for _ in self.room_view.players]

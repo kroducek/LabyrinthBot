@@ -5,7 +5,7 @@ Tlačítka: Inventář | Moje možnosti | Prozkoumat místnost | Mapa
 """
 
 import discord
-from .player_state import get_state
+from .player_state import get_state, is_alive
 from .items import ITEMS, SearchView
 from .equip import InventoryView, inventory_embed
 from .stats import StatsView
@@ -160,6 +160,11 @@ class BasicMenuView(discord.ui.View):
         if interaction.user not in self.players:
             await interaction.response.send_message("*Nejsi v této místnosti.*", ephemeral=True)
             return
+        if not is_alive(self.game_id, interaction.user):
+            await interaction.response.send_message(
+                "*Jsi mrtvý. Z téhle strany už nic neprozkoumáš.*", ephemeral=True
+            )
+            return
         view = SearchView(self.game_id, interaction.user, self.room_name,
                          room_id=self.room_id, room_state=self.room_state,
                          room_view=getattr(self, "room_view", None))
@@ -194,6 +199,10 @@ class KillView(discord.ui.View):
     async def kill_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.murderer.id:
             await interaction.response.send_message("*Tohle není tvoje akce.*", ephemeral=True)
+            return
+
+        if not is_alive(self.game_id, self.murderer):
+            await interaction.response.send_message("*Jsi mrtvý — nemůžeš už zabíjet.*", ephemeral=True)
             return
 
         victim_state = get_state(self.game_id, self.victim)

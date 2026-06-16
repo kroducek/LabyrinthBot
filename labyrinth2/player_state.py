@@ -72,6 +72,10 @@ def get_state(game_id: str, member: discord.Member) -> PlayerState:
         game_states[game_id][member.id] = PlayerState(member=member)
     return game_states[game_id][member.id]
 
+def is_alive(game_id: str, member: discord.Member) -> bool:
+    """Je hráč naživu? Centrální pravda pro zamykání akcí mrtvým hráčům."""
+    return get_state(game_id, member).alive
+
 def init_game(game_id: str, players: list[discord.Member]):
     """Inicializuje hru – přiřadí náhodně vraha a dá mu zbraň."""
     from .items import ITEMS, WEAPONS
