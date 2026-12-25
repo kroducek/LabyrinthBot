@@ -1,545 +1,379 @@
-"""
-game.py
-Herní logika místností s kompasovým systémem a vláknovým pohybem.
+"""Pravidla jedné partie, nezávislá na Discordu. Časy jsou monotónní."""
 
-Každá skupina hráčů ve stejné místnosti sdílí jedno Discord vlákno.
-P�i rozdělení u dveří vznikají nová vlákna pro každou podskupinu.
-"""
-
-import discord
 import random
-from collections import Counter
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 
-from .player_state import init_game, set_escape_code_length, is_alive
-from .basic_menu import BasicMenuView, check_and_send_kill_prompt
-from .thread_manager import (
-    create_thread, move_group_to_room, archive_thread,
-    add_players_to_thread, rekey_thread,
-)
-from .rooms import get_random_room_id, get_room_data, get_unique_room_ids
+from . import items
+from .board import ALPHABET
+from .darkness import is_dark
+from .player_state import INNOCENTS, KILLERS, Player
+from .rooms import get_random_room_id, get_unique_room_ids
 
-ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-
-# game_id -> { room_name -> room_id }   (předgenerovaná mapa typů místností)
-game_room_map: dict[str, dict[str, str]] = {}
-# game_id -> { room_name -> dict }      (sdílený stav místnosti, např. palivo generátoru)
-game_room_state: dict[str, dict[str, dict]] = {}
-# game_id -> { room_name -> RoomView }  (aktivní view každé místnosti pro merge hráčů)
-game_active_rooms: dict[str, dict[str, "RoomView"]] = {}
-
+DIRECTIONS = {"N": ("⬆️ Sever", 0, -1), "S": ("⬇️ Jih", 0, 1),
+              "W": ("⬅️ Západ", -1, 0), "E": ("➡️ Východ", 1, 0)}
+MAP_SIZES = (3, 4, 6, 8)
+MAX_PLAYERS = 12
+VOTE_SECONDS = 60
+CHOICE_SECONDS = 120
+HOLD_SECONDS = 30
+TRAP_SECONDS = 45
 
 
-def generate_room_map(game_id: str, rows: int, cols: int) -> dict[str, str]:
-    """Předgeneruje typy místností pro celou mapu. Unique místnosti se přiřadí náhodně."""
-    if game_id in game_room_map:
-        return game_room_map[game_id]
-
-    room_map: dict[str, str] = {}
-
-    # Collect non-corner coords
-    non_corner = []
-    for r in range(1, rows + 1):
-        for ci in range(cols):
-            is_corner = (r in (1, rows)) and (ci in (0, cols - 1))
-            coord = f"{ALPHABET[ci]}{r}"
-            if is_corner:
-                room_map[coord] = "start_room"
-            else:
-                non_corner.append(coord)
-
-    # Přiřaď unique místnosti (např. exit_room) náhodně
-    unique_ids = get_unique_room_ids()
-    unique_coords = random.sample(non_corner, min(len(unique_ids), len(non_corner)))
-    for coord, uid in zip(unique_coords, unique_ids):
-        room_map[coord] = uid
-
-    # Zbytek náhodně
-    for coord in non_corner:
-        if coord not in room_map:
-            room_map[coord] = get_random_room_id(exclude_hub=True)
-
-    # Garantuj aspoň jednu svatyni (zdroj částí únikového kódu) a podle počtu
-    # svatyní nastav délku kódu — sebráním všech částí jde kód složit celý.
-    shrine_coords = [c for c, rid in room_map.items() if rid == "abandoned_shrine"]
-    if not shrine_coords:
-        candidates = [
-            c for c in non_corner
-            if room_map[c] not in get_unique_room_ids() and room_map[c] != "start_room"
-        ]
-        if candidates:
-            forced = random.choice(candidates)
-            room_map[forced] = "abandoned_shrine"
-            shrine_coords = [forced]
-    set_escape_code_length(game_id, max(len(shrine_coords), 1))
-
-    game_room_map[game_id] = room_map
-    game_room_state[game_id] = {}
-    return room_map
+class RuleError(ValueError):
+    """Zamítnutá akce. Text lze přímo ukázat hráči."""
 
 
-def get_room_id_for(game_id: str, room_name: str, map_rows: int, map_cols: int) -> str:
-    """Vrátí room_id pro konkrétní souřadnici — generuje mapu pokud ještě neexistuje."""
-    room_map = generate_room_map(game_id, map_rows, map_cols)
-    return room_map.get(room_name, "labyrinth_hub")
+def require(condition, message="Tato akce už není dostupná. Otevři aktuální panel."):
+    if not condition:
+        raise RuleError(message)
 
 
-def get_room_state(game_id: str, room_name: str) -> dict:
-    """Vrátí sdílený stav místnosti (vytvoří prázdný pokud neexistuje)."""
-    states = game_room_state.setdefault(game_id, {})
-    return states.setdefault(room_name, {})
-
-DIRECTION_EMOJI  = {"N": "⬆️", "S": "⬇️", "W": "⬅️", "E": "➡️"}
-DIRECTION_LABEL  = {"N": "Sever", "S": "Jih", "W": "Západ", "E": "Východ"}
-DOOR_COLORS = {
-    0: ("🔴", "Červené"),
-    1: ("🔵", "Modré"),
-    2: ("🟢", "Zelené"),
-    3: ("🟡", "Žluté"),
-}
+def xy(name):
+    return ALPHABET.index(name[0]), int(name[1:]) - 1
 
 
-# ── Souřadnicové pomocné funkce ───────────────────────────────────────────────
-
-def parse_coord(room_name: str) -> tuple[str, int]:
-    return room_name[0], int(room_name[1:])
-
-def format_coord(col: str, row: int) -> str:
-    return f"{col}{row}"
-
-def col_index(col: str) -> int:
-    return ALPHABET.index(col)
-
-def get_available_directions(room_name: str, rows: int, cols: int) -> list[str]:
-    col, row = parse_coord(room_name)
-    cidx = col_index(col)
-    dirs = []
-    if row > 1:        dirs.append("N")
-    if row < rows:     dirs.append("S")
-    if cidx > 0:       dirs.append("W")
-    if cidx < cols-1:  dirs.append("E")
-    return dirs
-
-def neighbor_in_direction(room_name: str, direction: str) -> str:
-    col, row = parse_coord(room_name)
-    cidx = col_index(col)
-    if direction == "N": return format_coord(col, row - 1)
-    if direction == "S": return format_coord(col, row + 1)
-    if direction == "W": return format_coord(ALPHABET[cidx - 1], row)
-    if direction == "E": return format_coord(ALPHABET[cidx + 1], row)
-
-def opposite_direction(d: str) -> str:
-    return {"N": "S", "S": "N", "W": "E", "E": "W"}[d]
-
-def dice_sides(room_name: str, rows: int, cols: int) -> int:
-    return len(get_available_directions(room_name, rows, cols))
+def distance(a, b):
+    x, y = xy(a)
+    u, v = xy(b)
+    return abs(x - u) + abs(y - v)
 
 
-# ── RoomView ──────────────────────────────────────────────────────────────────
+def neighbors(name, size):
+    x, y = xy(name)
+    return {d: f"{ALPHABET[x+dx]}{y+dy+1}" for d, (_, dx, dy) in DIRECTIONS.items()
+            if 0 <= x + dx < size and 0 <= y + dy < size}
 
-class RoomView(discord.ui.View):
-    def __init__(
-        self,
-        players: list[discord.Member],
-        room_name: str = "A1",
-        room_id: str = None,
-        map_rows: int = 4,
-        map_cols: int = 4,
-        game_id: str = None,
-        came_from: str = None,
-        parent_channel: discord.TextChannel = None,
-        thread: discord.Thread = None,
-    ):
-        super().__init__(timeout=None)
-        self.players = list(players)          # kopie, ne reference
-        self.room_name = room_name
-        # Pokud room_id není zadáno, načti z předgenerované mapy hry
-        if room_id is None:
-            gid = game_id or room_name
-            room_id = get_room_id_for(gid, room_name, map_rows, map_cols)
-        self.room_id = room_id
-        self.map_rows = map_rows
-        self.map_cols = map_cols
-        self.game_id = game_id or room_name
-        self.came_from = came_from
-        self.parent_channel = parent_channel  # původní lobby kanál
-        self.thread = thread                  # vlákno této skupiny
-        self.choices: dict[int, str] = {}     # user_id -> direction
-        self.directions: list[tuple[str, int]] = []
-        self.message: discord.Message = None
-        self.room_state: dict = get_room_state(self.game_id, room_name)
+
+@dataclass
+class Room:
+    kind: str
+    data: dict = field(default_factory=dict)
+    capacity: dict[str, int] = field(default_factory=dict)
+    choices: dict[int, str] = field(default_factory=dict)
+    holder: int | None = None
+    hold_until: float = 0
+    move_at: float = 0
+
+    def free(self, direction):
+        return self.capacity.get(direction, 0) - list(self.choices.values()).count(direction)
+
+    def widen(self, count):
+        """Přidá místa po nízkém hodu i po spojení dvou skupin."""
+        if self.capacity:
+            for _ in range(count - sum(self.capacity.values())):
+                door = min(self.capacity, key=self.capacity.get)
+                self.capacity[door] += 1
+
+    def remove(self, uid):
+        if self.holder == uid:
+            self.holder = None
+        self.choices.pop(uid, None)
+        if not self.choices:
+            self.move_at = 0
+
+
+def generate_map(size):
+    corners, middle = [], []
+    for x in range(size):
+        for y in range(size):
+            corner = x in (0, size - 1) and y in (0, size - 1)
+            (corners if corner else middle).append(f"{ALPHABET[x]}{y+1}")
+    random.shuffle(middle)
+    rooms = {name: Room("start_room") for name in corners}
+    # I 3×3 má strojovnu, síň, svatyni, strom i chodbu. Kód se vždy vejde do formuláře.
+    fixed = get_unique_room_ids() + ["abandoned_shrine"] * (size - 2) + ["plant_room", "dark_corridor"]
+    for kind in fixed:
+        rooms[middle.pop()] = Room(kind)
+    for name in middle:
+        rooms[name] = Room(get_random_room_id())
+    return rooms, random.choice(corners)
+
+
+class Game:
+    def __init__(self, members, size):
+        require(size in MAP_SIZES and 1 <= len(members) <= MAX_PLAYERS)
+        require(len({m.id for m in members}) == len(members))
+        self.size = size
+        self.practice = len(members) < 3
+        self.rooms, self.start = generate_map(size)
+        self.exit = next(n for n, r in self.rooms.items() if r.kind == "exit_room")
+        self.code = "".join(str(random.randrange(10)) for r in self.rooms.values() if r.kind == "abandoned_shrine")
+        self.revealed = 0
+        self.players: dict[int, Player] = {}
+        self.killer = random.choice(members).id if len(members) > 1 else None
+        roles = []
+        for member in members:
+            if not roles:
+                roles = random.sample(INNOCENTS, len(INNOCENTS))
+            role = random.choice(KILLERS) if member.id == self.killer else roles.pop()
+            p = Player(member, role, self.start)
+            p.visits.add(self.start)
+            if p.killer or role == "detektiv":
+                p.equipped = random.choice(["knife", "axe"]) if p.killer else "gun"
+                p.inventory.append(p.equipped)
+            self.players[p.id] = p
+
+        self.winner = None
+        self.news: list[str] = []
+        self.vote_used = False
+        self.vote_until = 0
+        self.votes: dict[int, int] = {}
+        self.trap = None
 
     @property
-    def send_target(self) -> discord.abc.Messageable:
-        """Kam posílat zprávy — vlákno pokud existuje, jinak kanál."""
-        return self.thread or self.parent_channel
+    def progress(self):
+        return " ".join(self.code[:self.revealed] + "_" * (len(self.code) - self.revealed))
 
-    def _create_embed(self) -> discord.Embed:
-        from .darkness import is_dark
-        dirs = get_available_directions(self.room_name, self.map_rows, self.map_cols)
-        sides = len(dirs)
-        corner_note = " *(rohová)*" if sides == 2 else (" *(okrajová)*" if sides == 3 else "")
+    def occupants(self, name=None):
+        return [p for p in self.players.values() if p.alive and (name is None or p.room == name)]
 
-        room_data = get_room_data(self.room_id)
+    def bodies(self, name):
+        return [p for p in self.players.values() if not p.alive and not p.escaped and p.room == name]
 
-        if is_dark(self.room_id, self.room_state):
-            desc = "*Naprostá tma. Uprostřed místnosti slabě svítí podstavec s kostkami — vše ostatní pohltila tma.*"
-        elif self.room_state.get("lit") and "description_lit" in room_data:
-            desc = f"*{room_data['description_lit']}*"
+    def actor(self, uid, name):
+        p = self.players.get(uid)
+        require(not self.winner and p and p.alive and p.room == name,
+                "Už nejsi v této místnosti nebo hra skončila.")
+        return p
+
+    def hint(self, p):
+        targets = [n for n, r in self.rooms.items() if r.kind == "abandoned_shrine" and not r.data.get("lit")]
+        target = min(targets, key=lambda n: distance(n, p.room)) if targets else self.exit
+        if target == p.room:
+            return "Cíl je tady."
+        doors = neighbors(p.room, self.size)
+        misled = p.role == "blázen" or any(q.role == "manipulátor" for q in self.occupants(p.room))
+        choose = max if misled else min
+        direction = choose(doors, key=lambda d: distance(doors[d], target))
+        return ("Svatyně" if targets else "Strojovna") + " • " + DIRECTIONS[direction][0]
+
+    def _check_end(self):
+        if self.killer is not None and not self.players[self.killer].alive:
+            self.winner = "innocents"
+        elif not any(not p.killer for p in self.occupants()):
+            self.winner = "innocents" if any(p.escaped for p in self.players.values()) else "killer"
+
+    def winners(self):
+        if self.practice or not self.winner:
+            return []
+        return [p.id for p in self.players.values()
+                if (p.alive or p.escaped) and p.killer == (self.winner == "killer")]
+
+    def _out(self, p, escaped=False):
+        self.rooms[p.room].remove(p.id)
+        p.alive = False
+        p.escaped = escaped
+        p.equipped = None
+        p.trapped_until = 0
+        self.news.append(("🚪 Unikl/a " if escaped else "💀 Zemřel/a ") + f"<@{p.id}>.")
+
+    def _settle(self, now):
+        """Po smrti či útěku může mít zbytek skupiny už zvolené dveře."""
+        self._check_end()
+        if self.winner:
+            return
+        for name, room in self.rooms.items():
+            group = self.occupants(name)
+            if not group:
+                room.capacity.clear()
+                room.holder = None
+            elif len(room.choices) == len(group):
+                self._move(name, group, now)
+
+    def _move(self, name, group, now):
+        room = self.rooms[name]
+        doors = neighbors(name, self.size)
+        arrivals = defaultdict(list)
+        for p in group:
+            arrivals[doors[room.choices[p.id]]].append(p)
+        room.capacity.clear()
+        room.choices.clear()
+        room.move_at = 0
+        for dest, party in arrivals.items():
+            for p in party:
+                p.room = dest
+                p.moves += 1
+                p.actions.clear()
+                p.visits.add(dest)
+                if self.trap == dest and not p.killer:
+                    p.trapped_until = now + TRAP_SECONDS
+                    self.trap = None
+            target = self.rooms[dest]
+            target.widen(len(self.occupants(dest)))
+            if target.choices:
+                target.move_at = max(target.move_at, now + TRAP_SECONDS + 5)
+
+    def _travel(self, p, room, action, arg, now):
+        if action == "take":
+            require(room.holder is None and not room.capacity)
+            room.holder, room.hold_until = p.id, now + HOLD_SECONDS
+            return "Máš kostky. Hoď nebo je vrať do 30 sekund."
+        if action in ("return", "roll"):
+            require(room.holder == p.id and not room.capacity, "Kostky už nedržíš.")
+            room.holder = None
+            if action == "return":
+                return "Kostky jsou zpátky na podstavci."
+            doors = neighbors(p.room, self.size)
+            room.capacity = {d: random.randint(1, len(doors)) for d in doors}
+            room.widen(len(self.occupants(p.room)))
+            return "Kostky určily kapacitu dveří. Vyber si směr."
+        require(action == "door" and p.id not in room.choices)
+        require(not p.trapped_until, "Jsi v pasti. Počkej na uvolnění nebo požádej někoho o pomoc.")
+        require(room.free(arg) > 0, "Tyto dveře už jsou plné.")
+        if not room.choices:
+            room.move_at = now + CHOICE_SECONDS
+        room.choices[p.id] = arg
+        target = neighbors(p.room, self.size)[arg]
+        self._settle(now)
+        return f"Volíš {DIRECTIONS[arg][0]} → {target}."
+
+    def _finish_vote(self, now):
+        counts = Counter(self.votes.values())
+        self.vote_until = 0
+        if counts and max(counts.values()) > len(self.occupants()) // 2:
+            uid, total = counts.most_common(1)[0]
+            self.news.append(f"🗳️ Většina označila <@{uid}> ({total} hlasů).")
+            self._out(self.players[uid])
         else:
-            desc = f"*{room_data['description']}*"
+            self.news.append("🗳️ Bez nadpoloviční většiny. Nikdo nebyl vyřazen.")
+        for room in self.rooms.values():
+            if room.choices:
+                room.move_at = now + CHOICE_SECONDS
+        self._settle(now)
 
-        embed = discord.Embed(
-            title=f"🚪 [{self.room_name}] {room_data['name']}{corner_note}",
-            description=(
-                f"{desc}\n\n"
-                f"**Hráči zde ({len(self.players)}):** " +
-                ", ".join(p.display_name for p in self.players)
-            ),
-            color=0x111111 if is_dark(self.room_id, self.room_state) else 0x2B2D31,
-        )
-        dir_lines = []
-        for d in dirs:
-            neighbor = neighbor_in_direction(self.room_name, d)
-            dir_lines.append(f"{DIRECTION_EMOJI[d]} **{DIRECTION_LABEL[d]}** → `{neighbor}`")
-        embed.add_field(name="🧭 Východy", value="\n".join(dir_lines), inline=False)
+    def tick(self, now):
+        """Časovače bez čekání v callbacku. Vrací místnosti k překreslení."""
+        changed = set()
+        if self.vote_until:
+            if now >= self.vote_until:
+                self._finish_vote(now)
+                changed.update(self.rooms)
+            return changed
+        for p in self.occupants():
+            if p.trapped_until and now >= p.trapped_until:
+                p.trapped_until = 0
+                changed.add(p.room)
+        for name, room in self.rooms.items():
+            if room.holder is not None and now >= room.hold_until:
+                room.holder = None
+                changed.add(name)
+            if room.choices and now >= room.move_at:
+                group = self.occupants(name)
+                for p in group:
+                    if p.id not in room.choices:
+                        room.choices[p.id] = random.choice([d for d in room.capacity if room.free(d)])
+                self._move(name, group, now)
+                changed.add(name)
+        return changed
 
-        # Mrtvoly ležící v místnosti (sdílený stav místnosti)
-        corpses = self.room_state.get("corpses", [])
-        if corpses:
-            body_line = "\n".join(f"💀 **{c['name']}** — leží nehybně na zemi" for c in corpses)
-            embed.add_field(name="Na zemi leží", value=body_line, inline=False)
+    def can_kill(self, p, target):
+        return (p.alive and p.killer and items.has_tag(p, "zbraň") and target.alive
+                and target.room == p.room and p.id != target.id
+                and (len(self.occupants(p.room)) == 2 or bool(target.trapped_until)))
 
-        return embed
+    def _ability(self, p, room, action, ids, now):
+        if action == "trap":
+            require(p.role == "pastičkář" and self.trap is None and "trap" not in p.actions)
+            self.trap = p.room
+            p.actions.add("trap")
+            return "Past je nastražená pro dalšího příchozího."
+        if action == "repair":
+            require(p.role == "technik" and not p.used and p.room == self.exit and room.data.get("fuel", 0) < 3)
+            room.data["fuel"] = room.data.get("fuel", 0) + 1
+            p.used = True
+            return "Oprava nahradila jeden kanystr."
+        require(len(ids) == (2 if action == "double" else 1) and len(ids) == len(set(ids)))
+        require(all(uid in self.players and uid != p.id and self.players[uid].room == p.room for uid in ids))
+        target = self.players[ids[0]]
+        if action in ("loot", "revive"):
+            require(not target.alive and not target.escaped, "Tělo už tu není.")
+            if action == "loot":
+                require(target.inventory, "Tělo už je prázdné.")
+                p.inventory.extend(target.inventory)
+                target.inventory.clear()
+                return "Předměty z těla jsou v inventáři."
+            require(p.role == "doktor" and not p.used)
+            target.alive = True
+            p.used = True
+            room.widen(len(self.occupants(p.room)))
+            if room.choices:
+                room.move_at = now + CHOICE_SECONDS
+            self.news.append(f"💊 <@{target.id}> se vrací mezi živé.")
+            return "Oživení se podařilo."
+        require(all(self.players[uid].alive for uid in ids))
+        if action == "free":
+            require(target.trapped_until)
+            target.trapped_until = 0
+            return "Past povolila."
+        if action == "kill":
+            require(self.can_kill(p, target), "Příležitost k vraždě pominula.")
+        elif action == "double":
+            require(p.role == "sériový vrah" and p.moves >= 2 and not p.used and items.has_tag(p, "zbraň"))
+            p.used = True
+        elif action == "shoot":
+            require(p.role == "detektiv" and p.moves >= 2 and not p.used and p.equipped == "gun")
+            p.consume("gun")
+            p.used = True
+        else:
+            raise RuleError("Neznámá akce.")
+        for uid in ids:
+            self._out(self.players[uid])
+        self._settle(now)
+        return "Útok dokončen."
 
-    def _waiting_embed(self) -> discord.Embed:
-        """Embed zobrazující kdo už si vybral dveře a kdo čeká."""
-        lines = []
-        for p in self.players:
-            if p.id in self.choices:
-                d = self.choices[p.id]
-                lines.append(f"✅ {p.display_name} → {DIRECTION_EMOJI[d]} {DIRECTION_LABEL[d]}")
-            else:
-                lines.append(f"⏳ {p.display_name} — čeká...")
-        embed = discord.Embed(
-            title=f"🚪 Místnost [{self.room_name}] — čekáme",
-            description="\n".join(lines),
-            color=0x2B2D31,
-        )
-        return embed
-
-    def _build_menu(self) -> "BasicMenuView":
-        menu = BasicMenuView(
-            game_id=self.game_id,
-            players=self.players,
-            room_name=self.room_name,
-            map_rows=self.map_rows,
-            map_cols=self.map_cols,
-            room_id=self.room_id,
-            room_state=self.room_state,
-        )
-        menu.room_view = self   # back-reference pro update embed po rozsvícení
-        return menu
-
-    @discord.ui.button(label="🎲 Vzít kostky na podstavci", style=discord.ButtonStyle.primary,
-                       custom_id="lab2_take_dice")
-    async def take_dice_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user not in self.players:
-            await interaction.response.send_message("*Nejsi v této místnosti.*", ephemeral=True)
-            return
-        if not is_alive(self.game_id, interaction.user):
-            await interaction.response.send_message("*Jsi mrtvý — mrtví už nejednají.*", ephemeral=True)
-            return
-
-        self.remove_item(button)
-        await interaction.response.edit_message(view=self)
-
-        sides = dice_sides(self.room_name, self.map_rows, self.map_cols)
-
-        embed = discord.Embed(
-            title="🎲 Kostky sebrány",
-            description=(
-                f"**{interaction.user.display_name}** přistoupil k podstavci a sebral kostky.\n\n"
-                f"Místnost má **{sides} průchodů** — kostky mají **{sides} stěn**.\n\n"
-                "*Co uděláš s kostkami?*"
-            ),
-            color=0x2B2D31,
-        )
-
-        dice_view = DiceView(room_view=self, holder=interaction.user, sides=sides)
-        await self.send_target.send(embed=embed, view=dice_view)
-
-    def apply_roll_and_show_doors(self, rolls: list[int]):
-        available = get_available_directions(self.room_name, self.map_rows, self.map_cols)
-        n_doors = len(available)
-
-        # Kapacita dveří z hodů (jeden hod = jedny dveře), doplň na počet dveří
-        caps = list(rolls[:n_doors])
-        while len(caps) < n_doors:
-            caps.append(1)
-
-        # GARANCE proti softlocku: součet kapacit musí pokrýt VŠECHNY hráče,
-        # jinak by zbylí hráči neměli kam jít a místnost by se nikdy nevyřešila.
-        # Případný deficit rozdělíme round-robin mezi dveře.
-        deficit = len(self.players) - sum(caps)
-        i = 0
-        while deficit > 0:
-            caps[i % n_doors] += 1
-            deficit -= 1
-            i += 1
-
-        self.directions = list(zip(available, caps))
-
-        for i, (direction, cap) in enumerate(self.directions):
-            emoji, _ = DOOR_COLORS[i]
-            neighbor = neighbor_in_direction(self.room_name, direction)
-            btn = discord.ui.Button(
-                label=f"{emoji} {DIRECTION_LABEL[direction]} → {neighbor} [{cap}]",
-                style=discord.ButtonStyle.secondary,
-                custom_id=f"lab2_door_{i}",
-            )
-            btn.callback = self.make_door_callback(i)
-            self.add_item(btn)
-
-    def make_door_callback(self, door_index: int):
-        async def callback(interaction: discord.Interaction):
-            if interaction.user not in self.players:
-                await interaction.response.send_message("*Nejsi v této místnosti.*", ephemeral=True)
-                return
-
-            if not is_alive(self.game_id, interaction.user):
-                await interaction.response.send_message("*Jsi mrtvý — mrtví už nejednají.*", ephemeral=True)
-                return
-
-            if interaction.user.id in self.choices:
-                await interaction.response.send_message("*Své rozhodnutí už jsi učinil!*", ephemeral=True)
-                return
-
-            direction, cap = self.directions[door_index]
-
-            if cap <= 0:
-                await interaction.response.send_message(
-                    "*Tato cesta je už plná! Musíš jinudy.*", ephemeral=True
-                )
-                return
-
-            # Zaznamenej volbu, sniž kapacitu
-            self.directions[door_index] = (direction, cap - 1)
-            self.choices[interaction.user.id] = direction
-
-            # Aktualizuj label
-            new_cap = cap - 1
-            neighbor = neighbor_in_direction(self.room_name, direction)
-            emoji, _ = DOOR_COLORS[door_index]
-            for item in self.children:
-                if getattr(item, "custom_id", "") == f"lab2_door_{door_index}":
-                    item.label = f"{emoji} {DIRECTION_LABEL[direction]} → {neighbor} [{new_cap}]"
-                    # Zakáž až po zpracování — hráč který snížil na 0 prošel jako poslední
-                    if new_cap == 0 and len(self.choices) < len(self.players):
-                        item.disabled = True
-                    break
-
-            # Všichni zvolili?
-            if len(self.choices) < len(self.players):
-                # Ukaž waiting embed
-                await interaction.response.edit_message(
-                    embed=self._waiting_embed(), view=self
-                )
-                return
-
-            # ── Všichni zvolili → rozdělení do skupin ────────────────────────
-            await interaction.response.edit_message(
-                content=f"*Skupina opouští místnost {self.room_name}...*",
-                embed=None, view=None,
-            )
-
-            # Odregistruj tuto místnost — všichni odcházejí
-            game_active_rooms.get(self.game_id, {}).pop(self.room_name, None)
-
-            # Seskup hráče podle zvoleného směru
-            groups: dict[str, list[discord.Member]] = {}
-            for player in self.players:
-                d = self.choices[player.id]
-                groups.setdefault(d, []).append(player)
-
-            original_players = list(self.players)
-            thread_reused = False  # převzalo původní vlákno některá podskupina?
-
-            for chosen_dir, subgroup in groups.items():
-                next_room_name = neighbor_in_direction(self.room_name, chosen_dir)
-
-                # Zkontroluj jestli v cílové místnosti už někdo je → merge
-                existing_view = game_active_rooms.get(self.game_id, {}).get(next_room_name)
-                if existing_view is not None:
-                    # MERGE — připoj podskupinu do existující místnosti
-                    dest_old_players = list(existing_view.players)
-                    existing_view.players.extend(subgroup)
-
-                    # Discord: přidej hráče do cílového vlákna + přemapuj klíč skupiny
-                    await add_players_to_thread(existing_view.thread, subgroup)
-                    rekey_thread(
-                        self.game_id, dest_old_players,
-                        existing_view.players, existing_view.thread,
-                    )
-
-                    mentions = " ".join(p.mention for p in subgroup)
-                    await existing_view.send_target.send(
-                        f"{mentions}\n"
-                        f"*Přichází skupina z {DIRECTION_LABEL[chosen_dir]}u — místnost **{next_room_name}**.*"
-                    )
-                    await existing_view.message.edit(
-                        embed=existing_view._create_embed(), view=existing_view
-                    )
-                    await check_and_send_kill_prompt(
-                        existing_view.send_target, existing_view.game_id,
-                        existing_view.players, existing_view.room_name, existing_view,
-                    )
-                    continue
-
-                # Žádná skupina tam není → vytvoř nové vlákno a RoomView
-                new_thread = await move_group_to_room(
-                    parent_channel=self.parent_channel,
-                    game_id=self.game_id,
-                    old_players=original_players,
-                    subgroup=subgroup,
-                    from_room=self.room_name,
-                    to_room=next_room_name,
-                    direction_label=DIRECTION_LABEL[chosen_dir],
-                )
-                # Pokud move_group_to_room vrátil přímo naše původní vlákno,
-                # znamená to, že celá skupina šla jedním směrem do prázdné
-                # místnosti a vlákno se jen přejmenovalo → nearchivovat.
-                if new_thread is self.thread:
-                    thread_reused = True
-
-                next_view = RoomView(
-                    players=subgroup,
-                    room_name=next_room_name,
-                    map_rows=self.map_rows,
-                    map_cols=self.map_cols,
-                    game_id=self.game_id,
-                    came_from=opposite_direction(chosen_dir),
-                    parent_channel=self.parent_channel,
-                    thread=new_thread,
-                )
-                menu_view = next_view._build_menu()
-
-                msg = await new_thread.send(
-                    embed=next_view._create_embed(), view=next_view
-                )
-                next_view.message = msg
-                await new_thread.send(view=menu_view)
-
-                # Zaregistruj novou místnost
-                game_active_rooms.setdefault(self.game_id, {})[next_room_name] = next_view
-
-                await check_and_send_kill_prompt(
-                    new_thread, next_view.game_id,
-                    next_view.players, next_view.room_name, next_view,
-                )
-
-            # Pokud původní vlákno nepřevzala žádná podskupina (skupina se
-            # rozdělila nebo celá splynula s jinou), nikdo v něm nezůstal →
-            # archivuj ho, ať se vlákna nehromadí.
-            if not thread_reused:
-                await archive_thread(self.game_id, original_players, self.room_name)
-
-        return callback
-
-# ── DiceView ──────────────────────────────────────────────────────────────────
-
-class DiceView(discord.ui.View):
-    """Zobrazí se po sebrání kostek — hráč může hodit nebo položit zpět."""
-
-    def __init__(self, room_view: "RoomView", holder: discord.Member, sides: int):
-        super().__init__(timeout=None)
-        self.room_view = room_view
-        self.holder = holder
-        self.sides = sides
-
-    @discord.ui.button(label="🎲 Hodit s kostkami", style=discord.ButtonStyle.success,
-                       custom_id="lab2_dice_roll")
-    async def roll_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id != self.holder.id:
-            await interaction.response.send_message(
-                "*Kostky drží někdo jiný!*", ephemeral=True
-            )
-            return
-        if not is_alive(self.room_view.game_id, interaction.user):
-            await interaction.response.send_message("*Jsi mrtvý — mrtví už nejednají.*", ephemeral=True)
-            return
-
-        rolls = [random.randint(1, self.sides) for _ in self.room_view.players]
-
-        result_lines = "\n".join(
-            f"🎲 {p.display_name}: **{r}**"
-            for p, r in zip(self.room_view.players, rolls)
-        )
-
-        embed = discord.Embed(
-            title="🎲 Výsledek hodu",
-            description=(
-                f"**{interaction.user.display_name}** hodil kostkami!\n\n"
-                f"{result_lines}\n\n"
-                "*Magický mechanismus podstavce rozděluje kapacitu do dveří...*"
-            ),
-            color=0x00FF00,
-        )
-
-        # Deaktivuj obě tlačítka
-        for item in self.children:
-            item.disabled = True
-        await interaction.response.edit_message(view=self)
-        await interaction.followup.send(embed=embed)
-
-        # Aplikuj hod na dveře
-        self.room_view.apply_roll_and_show_doors(rolls)
-        room_embed = self.room_view._create_embed()
-        room_embed.add_field(
-            name="Dveře se otevřely",
-            value="Cesta dál je volná. Jakým směrem se vydáte?",
-            inline=False,
-        )
-        # Pošli novou zprávu s embédem přímo do vlákna — hráč nemusí scrollovat
-        new_msg = await self.room_view.send_target.send(embed=room_embed, view=self.room_view)
-        self.room_view.message = new_msg  # aktualizuj referenci pro budoucí edity
-
-    @discord.ui.button(label="↩️ Položit zpět", style=discord.ButtonStyle.secondary,
-                       custom_id="lab2_dice_return")
-    async def return_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id != self.holder.id:
-            await interaction.response.send_message(
-                "*Kostky drží někdo jiný!*", ephemeral=True
-            )
-            return
-
-        embed = discord.Embed(
-            title="↩️ Kostky vráceny",
-            description=(
-                f"**{interaction.user.display_name}** položil kostky zpět na podstavec.\n\n"
-                "*Někdo jiný si je může vzít.*"
-            ),
-            color=0x2B2D31,
-        )
-
-        # Deaktivuj obě tlačítka
-        for item in self.children:
-            item.disabled = True
-        await interaction.response.edit_message(view=self)
-        await interaction.followup.send(embed=embed)
-
-        # Obnov původní RoomView (nová instance = čisté tlačítko "Vzít kostky")
-        if self.room_view.message:
-            fresh_view = RoomView(
-                players=self.room_view.players,
-                room_name=self.room_view.room_name,
-                map_rows=self.room_view.map_rows,
-                map_cols=self.room_view.map_cols,
-                game_id=self.room_view.game_id,
-                came_from=self.room_view.came_from,
-                parent_channel=self.room_view.parent_channel,
-                thread=self.room_view.thread,
-            )
-            fresh_view.message = self.room_view.message
-            await self.room_view.message.edit(
-                embed=fresh_view._create_embed(), view=fresh_view
-            )
+    def act(self, uid, name, action, now, arg=None):
+        """Jediný vstup pro akce hráčů, včetně soukromých panelů a formuláře."""
+        p = self.actor(uid, name)
+        room = self.rooms[name]
+        if self.vote_until:
+            require(action == "vote" and now < self.vote_until, "Probíhá hlasování. Použij hlasovací lístek.")
+            require(uid not in self.votes, "Tvůj hlas už je uložený.")
+            require(arg in self.players and self.players[arg].alive)
+            self.votes[uid] = arg
+            if len(self.votes) == len(self.occupants()):
+                self._finish_vote(now)
+            return "Hlas zaznamenán."
+        if action == "call":
+            require(room.kind == "vote_room" and not self.vote_used and len(self.occupants()) >= 3)
+            self.vote_used = True
+            self.vote_until = now + VOTE_SECONDS
+            for r in self.rooms.values():
+                r.holder = None
+            self.news.append("🗳️ Hlasování začalo. Máte 60 sekund na diskusi a tajnou volbu.")
+            return "Svoláváš hlasování."
+        if action in ("take", "return", "roll", "door"):
+            return self._travel(p, room, action, arg, now)
+        if action == "equip":
+            require(arg in p.inventory, "Předmět už nemáš.")
+            p.equipped = None if p.equipped == arg else arg
+            return "Vybavení změněno."
+        if action == "search":
+            require(not is_dark(room.kind, room.data), "Nejdřív rozsviť.")
+            require("search" not in p.actions, "Už jsi tu hledal/a.")
+            p.actions.add("search")
+            if random.random() < 0.6:
+                found = items.random_item_id(room.kind)
+                p.inventory.append(found)
+                return "Nález • " + items.item_name(found)
+            return "Nic jsi nenašel/a."
+        if action == "escape":
+            require(not p.killer and name == self.exit and room.data.get("lit"))
+            if not room.data.get("open"):
+                require(self.revealed == len(self.code), "Nejdřív rozsvěťte všechny svatyně.")
+                require(str(arg).replace(" ", "") == self.code, "Nesprávný kód.")
+                room.data["open"] = True
+            self._out(p, escaped=True)
+            self._settle(now)
+            return "Unikl/a jsi. Ostatní nevinní mohou odejít bez kódu."
+        if action in ("trap", "repair", "loot", "revive", "free", "kill", "double", "shoot"):
+            return self._ability(p, room, action, arg or [], now)
+        available = items.options(room, p)
+        require(action in available)
+        _, blocked = available[action]
+        require(not blocked, blocked)
+        if action == "shrine":
+            room.data["lit"] = True
+            self.revealed += 1
+            return f"Ohně hoří. Společný kód • {self.progress}"
+        return items.perform(room, p, action)

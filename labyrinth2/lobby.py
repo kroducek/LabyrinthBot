@@ -1,220 +1,255 @@
+"""Slash příkazy a životní cyklus lobby."""
+
+import asyncio
+import logging
+import sqlite3
+
 import discord
-from discord.ext import commands
 from discord import app_commands
-import random
+from discord.ext import commands
 
-class LabyrinthLobby(discord.ui.View):
-    def __init__(self, author: discord.Member):
-        super().__init__(timeout=None)
-        self.author = author
-        self.players: list[discord.Member] = [author]
-        self.max_players = 12
-        self.map_size_str = "4x4"
-        self.add_item(MapSizeSelect())
-        self.update_start_button()
+from . import scores
+from .board import generate_text_board
+from .game import MAP_SIZES, MAX_PLAYERS
+from .stats import classes_embed
+from .thread_manager import Session
 
-    def _embed(self) -> discord.Embed:
-        title = f"Labyrinth by Arion *(v.0.3)* - LOBBY {len(self.players)}/{self.max_players}"
-        description = (
-            "*Vstupujete do temnoty, odkud není snadného návratu...*\n"
-            "*Připravte se na zkoušku důvěry a přežití.*\n\n"
-            f"🗺️ **Velikost mapy:** {self.map_size_str}\n\n"
-            "**Seznam hráčů:**\n"
-        )
-        if not self.players:
-            description += "*Zatím tu nikdo není...*"
-        else:
-            description += "\n".join(f"↼‶)ᕗ {p.mention}" for p in self.players)
+log = logging.getLogger(__name__)
 
-        embed = discord.Embed(
-            title=title,
-            description=description,
-            color=0x2B2D31  # Tmavá, cozy Discord barva
-        )
-        embed.set_footer(text="Čekáme na další odvážlivce...")
-        return embed
 
-    def update_start_button(self):
-        # Dynamically updates the "Začít hru" button text and color
-        start_button = discord.utils.get(self.children, custom_id="lab2_start")
-        if start_button:
-            start_button.label = f"Začít hru ({len(self.players)}/{self.max_players})"
-            # Example conditions for readying up
-            if len(self.players) == self.max_players:
-                start_button.style = discord.ButtonStyle.success
-            elif len(self.players) >= 6:
-                start_button.style = discord.ButtonStyle.primary
-            else:
-                start_button.style = discord.ButtonStyle.secondary
-
-    @discord.ui.button(label="Připojit se", style=discord.ButtonStyle.success, custom_id="lab2_join", row=0)
-    async def join_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user in self.players:
-            await interaction.response.send_message("*Už jsi v lobby, dobrodruhu.*", ephemeral=True)
-            return
-        if len(self.players) >= self.max_players:
-            await interaction.response.send_message("*Lobby je plné!*", ephemeral=True)
-            return
-            
-        self.players.append(interaction.user)
-        self.update_start_button()
-        await interaction.response.edit_message(embed=self._embed(), view=self)
-
-    @discord.ui.button(label="Odejít", style=discord.ButtonStyle.danger, custom_id="lab2_leave", row=0)
-    async def leave_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user not in self.players:
-            await interaction.response.send_message("*Nejsi v lobby.*", ephemeral=True)
-            return
-        
-        self.players.remove(interaction.user)
-        self.update_start_button()
-        await interaction.response.edit_message(embed=self._embed(), view=self)
-
-    @discord.ui.button(label="Začít hru (1/12)", style=discord.ButtonStyle.secondary, custom_id="lab2_start", row=0)
-    async def start_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user != self.author:
-            await interaction.response.send_message("*Hru může spustit pouze zakladatel.*", ephemeral=True)
-            return
-        
-        if len(self.players) < 1:
-            await interaction.response.send_message("*Na spuštění hry je potřeba alespoň 1 hráč.*", ephemeral=True)
-            return
-            
-        from .board import generate_text_board
-        from .game import RoomView
-        from .player_state import init_game
-
-        rows, cols = map(int, self.map_size_str.split('x'))
-        board_text = generate_text_board(rows, cols)
-
-        # Unikátní ID hry = channel ID
-        game_id = str(interaction.channel_id)
-
-        # Inicializace hráčů + náhodný výběr vraha
-        init_game(game_id, self.players)
-
-        embed = discord.Embed(
-            title="🗺️ Labyrint vytvořen",
-            description=f"*Hra začala! Místnosti (celkem {rows*cols}) byly rozloženy v mřížce {self.map_size_str}.*\n\n```text\n{board_text}\n```",
-            color=0x2B2D31
-        )
-        await interaction.response.edit_message(content=None, embed=embed, view=None)
-
-        # Výběr rohového startu
-        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-        corners = [
-            "A1",
-            f"{alphabet[cols-1]}1",
-            f"A{rows}",
-            f"{alphabet[cols-1]}{rows}"
-        ]
-        start_coord = random.choice(corners)
-
-        # Vytvoření prvního vlákna pro všechny hráče
-        from .thread_manager import create_thread
-        from .basic_menu import check_and_send_kill_prompt
-
-        # Ujisti se že máme TextChannel, ne Thread (pokud /lobby spuštěn ve vlákně)
-        raw_channel = interaction.channel
-        parent_channel = raw_channel.parent if isinstance(raw_channel, discord.Thread) else raw_channel
-
-        start_thread = await create_thread(
-            channel=parent_channel,
-            game_id=game_id,
-            players=self.players,
-            room_name=start_coord,
-        )
-
-        room_view = RoomView(
-            self.players, room_name=start_coord,
-            map_rows=rows, map_cols=cols, game_id=game_id,
-            parent_channel=parent_channel,
-            thread=start_thread,
-        )
-        menu_view = room_view._build_menu()
-
-        msg = await start_thread.send(embed=room_view._create_embed(), view=room_view)
-        room_view.message = msg
-        await start_thread.send(view=menu_view)
-
-        # Zaregistruj startovní místnost pro merge logiku
-        from .game import game_active_rooms
-        game_active_rooms.setdefault(game_id, {})[start_coord] = room_view
-
-        # Zkontroluj podmínky pro vrahovo tlačítko Zabít (případ 2 hráčů od startu)
-        await check_and_send_kill_prompt(
-            start_thread, game_id,
-            self.players, start_coord, room_view
-        )
-
-    @discord.ui.button(label="Pravidla", style=discord.ButtonStyle.secondary, custom_id="lab2_rules", row=1)
-    async def rules_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        embed = discord.Embed(
-            title="📜 Pravidla Labyrintu",
-            description=(
-                "*Temnota skrývá mnohá tajemství. Zde jsou základní pravidla přežití:*\n\n"
-                "**1.** Věř pouze sobě (nebo nikomu).\n"
-                "**2.** Zkoumej, hledej stopy a zkus uniknout.\n"
-                "**3.** Vrah je mezi vámi. Kdo to je?\n\n"
-                "*(Další pravidla budou doplněna...)*"
-            ),
-            color=0xA9A9A9
-        )
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-
-    @discord.ui.button(label="Classy", style=discord.ButtonStyle.secondary, custom_id="lab2_classes", row=1)
-    async def classes_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        embed = discord.Embed(
-            title="🎭 Dostupné Třídy",
-            description=(
-                "*Každý má svou roli v tomto příběhu. Jaká bude ta tvá?*\n\n"
-                "**Nevinní:**\n"
-                "🕵️ *Detektiv* - Zkušený vyšetřovatel\n"
-                "💊 *Doktor* - Může léčit a oživovat\n"
-                "👁️ *Skaut* - Rychlý průzkumník\n"
-                "📡 *Technik* - Zvládá operovat s generátorem\n"
-                "🃏 *Blázen* - Nevyzpytatelný element\n\n"
-                "**Vrazi:**\n"
-                "🎭 *Manipulátor* - Ovládá mysl ostatních\n"
-                "🪤 *Pastičkář* - Klade smrtící pasti\n"
-                "🔪 *Sériový vrah* - Nemilosrdný zabiják\n"
-            ),
-            color=0x483D8B
-        )
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+def rules():
+    embed = discord.Embed(title="🚪 Labyrinth 2.0 • Jak hrát", color=0x426F78,
+        description="Hrajte ve 3–12 lidech. Jeden z vás je vrah. Ve dvou hrajete bez bodů, sólo trénink je bez vraha.")
+    embed.add_field(name="1 • Zjisti svou roli",
+        value="V soukromém vlákně otevři **Moje role**. Najdeš tu i útok a další schopnosti. "
+              "Přes **Průzkum** otevři truhlu, ostatní si v ní mohou doplnit chybějící zásoby. "
+              "Předměty vezmeš do ruky přes **Inventář**.", inline=False)
+    embed.add_field(name="2 • Rozhodni, komu věříš",
+        value="Vezmi kostky a hoď. Volná místa u dveří platí pro celou skupinu. "
+              "Po první volbě máte dvě minuty, pak bot zbývající hráče rozřadí. "
+              "Pozor na dvojice s vrahem. Aktuální vlákno najdeš přes /labyrinth_status.", inline=False)
+    embed.add_field(name="3 • Útěk",
+        value="V každé svatyni obětuj minci a s vybaveným světlem zažehni ohně. "
+              "Všechny číslice jsou společné. Ve strojovně doplň 3 kanystry, spusť generátor a zadej kód. "
+              "Po prvním útěku mohou další nevinní projít bez kódu. Zásoby najdeš v rozích.", inline=False)
+    embed.add_field(name="4 • Vítězství",
+        value="Nevinní vyhrají smrtí vraha nebo pokud alespoň jeden unikne a ostatní už dohráli. "
+              "Vrah musí zabít všechny nevinné dřív, než někdo uprchne. V poradní síni lze jednou svolat "
+              "60s hlasování všech živých. Nadpoloviční většina vyřadí obviněného.", inline=False)
+    embed.set_footer(text="Zakladatel nebo správce může hru zrušit přes /labyrinth_cancel.")
+    return embed
 
 
 class MapSizeSelect(discord.ui.Select):
     def __init__(self):
-        options = [
-            discord.SelectOption(label="3x3 (Mládě)", description="Rychlá hra - 9 místností", value="3x3"),
-            discord.SelectOption(label="4x4 (Klasika)", description="Běžná hra - 16 místností", value="4x4", default=True),
-            discord.SelectOption(label="6x6 (Rozlehlé)", description="Dlouhá hra - 36 místností", value="6x6"),
-            discord.SelectOption(label="8x8 (Labyrint)", description="Peklo - 64 místností", value="8x8"),
-        ]
-        super().__init__(placeholder="Vyber velikost mapy", options=options, row=2)
+        options = [discord.SelectOption(label=f"{size}×{size} • {size**2} místností",
+                   description=f"Počet svatyní a číslic kódu • {size-2}",
+                   value=str(size), default=size == 4) for size in MAP_SIZES]
+        super().__init__(placeholder="Velikost mapy", options=options, row=2)
 
-    async def callback(self, interaction: discord.Interaction):
-        view: 'LabyrinthLobby' = self.view
-        if interaction.user != view.author:
-            await interaction.response.send_message("*Tohle nastavení může měnit jen zakladatel.*", ephemeral=True)
+    async def callback(self, interaction):
+        lobby = self.view
+        if interaction.user.id != lobby.host:
+            return await interaction.response.send_message("Mapu vybírá zakladatel.", ephemeral=True)
+        lobby.size = int(interaction.data["values"][0])
+        for option in self.options:
+            option.default = option.value == str(lobby.size)
+        await lobby.update(interaction)
+
+
+class LabyrinthLobby(discord.ui.View):
+    def __init__(self, registry, channel, author):
+        super().__init__(timeout=600)
+        self.registry = registry
+        self.channel = channel
+        self.players = {author.id: author}
+        self.host = author.id
+        self.size = 4
+        self.message = None
+        self.lock = asyncio.Lock()
+        self.add_item(MapSizeSelect())
+
+    def embed(self):
+        count = len(self.players)
+        practice = count < 3
+        self.start_btn.label = "Spustit trénink" if practice else "Začít hru"
+        embed = discord.Embed(title="🚪 Labyrinth 2.0 • Lobby", color=0x426F78,
+            description="Mezi vámi je vrah. Komu svěříš poslední místo u dveří?\n\n"
+                        f"**{self.size}×{self.size}** • {self.size**2} místností • "
+                        + ("Trénink bez bodů" if practice else "Bodovaná hra"))
+        embed.add_field(name=f"Hráči {count}/{MAX_PLAYERS}",
+                        value="\n".join(f"<@{uid}>" + (" 👑" if uid == self.host else "") for uid in self.players))
+        embed.set_footer(text="3–12 hráčů • 1–2 trénink • Po 10 minutách nečinnosti se lobby zavře.")
+        return embed
+
+    async def interaction_check(self, interaction):
+        if self.registry.get(self.channel.id) is self:
+            return True
+        await interaction.response.send_message("Lobby už není aktivní.", ephemeral=True)
+        return False
+
+    async def update(self, interaction):
+        async with self.lock:
+            if await self.interaction_check(interaction):
+                await interaction.response.edit_message(embed=self.embed(), view=self)
+
+    async def close(self, reason):
+        if self.registry.get(self.channel.id) is not self:
             return
-            
-        view.map_size_str = self.values[0]
-        for opt in self.options:
-            opt.default = (opt.value == view.map_size_str)
-            
-        await interaction.response.edit_message(embed=view._embed(), view=view)
+        self.registry.pop(self.channel.id)
+        self.stop()
+        if self.message:
+            try:
+                await self.message.edit(content=reason, embed=None, view=None)
+            except discord.HTTPException:
+                log.warning("Nelze zavřít zprávu lobby.")
+
+    async def on_timeout(self):
+        async with self.lock:
+            await self.close("⌛ Čas lobby vypršel. Novou založíš přes /lobby.")
+
+    @discord.ui.button(label="Připojit se", style=discord.ButtonStyle.success, row=0)
+    async def join_btn(self, interaction, button):
+        if interaction.user.id in self.players or len(self.players) >= MAX_PLAYERS:
+            return await interaction.response.send_message("Už jsi v lobby nebo je plno.", ephemeral=True)
+        self.players[interaction.user.id] = interaction.user
+        await self.update(interaction)
+
+    @discord.ui.button(label="Odejít", style=discord.ButtonStyle.secondary, row=0)
+    async def leave_btn(self, interaction, button):
+        if not self.players.pop(interaction.user.id, None):
+            return await interaction.response.send_message("Nejsi v lobby.", ephemeral=True)
+        if not self.players:
+            await interaction.response.defer()
+            async with self.lock:
+                await self.close("Poslední hráč odešel. Lobby je zavřená.")
+            return
+        if interaction.user.id == self.host:
+            self.host = next(iter(self.players))
+        await self.update(interaction)
+
+    @discord.ui.button(label="Začít hru", style=discord.ButtonStyle.primary, row=0)
+    async def start_btn(self, interaction, button):
+        async with self.lock:
+            if not await self.interaction_check(interaction):
+                return
+            if interaction.user.id != self.host or not self.players:
+                return await interaction.response.send_message("Hru spouští zakladatel.", ephemeral=True)
+            session = Session(self.registry, self.channel, self.host, list(self.players.values()), self.size)
+            self.registry[self.channel.id] = session
+            self.stop()
+            board = generate_text_board(self.size, self.size)
+            embed = discord.Embed(title="🗺️ Labyrinth 2.0 • Trénink" if session.game.practice else "🗺️ Labyrinth 2.0",
+                description=f"Start **{session.game.start}** • Pokračujte v soukromém vlákně.\n"
+                            "Najdete ho přes /labyrinth_status. Pravidla otevře /labyrinth_rules.\n"
+                            f"```\n{board}\n```", color=0x426F78)
+            try:
+                await interaction.response.edit_message(embed=embed, view=None)
+            except discord.HTTPException:
+                await session.finish("Lobby se nepodařilo spustit. Založ novou přes /lobby.")
+                return
+        await session.start()
+
+    @discord.ui.button(label="Pravidla", style=discord.ButtonStyle.secondary, row=1)
+    async def rules_btn(self, interaction, button):
+        await interaction.response.send_message(embed=rules(), ephemeral=True)
+
+    @discord.ui.button(label="Třídy", style=discord.ButtonStyle.secondary, row=1)
+    async def classes_btn(self, interaction, button):
+        await interaction.response.send_message(embed=classes_embed(), ephemeral=True)
+
+
+def parent_id(interaction):
+    channel = interaction.channel
+    return channel.parent_id if isinstance(channel, discord.Thread) else interaction.channel_id
 
 
 class LobbyCog(commands.Cog):
-    def __init__(self, bot):
-        self.bot = bot
+    def __init__(self):
+        self.active: dict[int, LabyrinthLobby | Session] = {}
 
-    @app_commands.command(name="lobby", description="Vytvoří novou Labyrinth 2.0 lobby")
+    async def cog_unload(self):
+        for entry in list(self.active.values()):
+            async with entry.lock:
+                if isinstance(entry, Session):
+                    await entry.finish("Bot se vypíná.")
+                else:
+                    await entry.close("Bot se vypíná.")
+
+    @app_commands.command(name="lobby", description="Založí partii Labyrinth 2.0")
+    @app_commands.guild_only()
     async def create_lobby(self, interaction: discord.Interaction):
-        view = LabyrinthLobby(interaction.user)
-        await interaction.response.send_message(embed=view._embed(), view=view)
+        channel = interaction.channel
+        if not isinstance(channel, discord.TextChannel) or channel.is_news():
+            return await interaction.response.send_message("Použij běžný textový kanál serveru.", ephemeral=True)
+        if channel.id in self.active:
+            return await interaction.response.send_message("Tady už běží lobby nebo hra.", ephemeral=True)
+        perms = interaction.app_permissions
+        needed = ("view_channel", "send_messages", "embed_links", "read_message_history",
+                  "create_private_threads", "send_messages_in_threads", "manage_threads")
+        missing = [key for key in needed if not getattr(perms, key)]
+        if missing:
+            return await interaction.response.send_message("Botovi chybí oprávnění • " + ", ".join(missing), ephemeral=True)
+        lobby = LabyrinthLobby(self.active, channel, interaction.user)
+        self.active[channel.id] = lobby
+        try:
+            await interaction.response.send_message(embed=lobby.embed(), view=lobby)
+            lobby.message = await interaction.original_response()
+        except discord.HTTPException:
+            await lobby.close("Vytvoření lobby selhalo.")
+            raise
+
+    @app_commands.command(name="labyrinth_rules", description="Zobrazí pravidla hry a schopnosti tříd")
+    async def show_rules(self, interaction: discord.Interaction):
+        await interaction.response.send_message(embeds=[rules(), classes_embed()], ephemeral=True)
+
+    @app_commands.command(name="labyrinth_status", description="Najde tvoji skupinu a ukáže průběh partie")
+    @app_commands.guild_only()
+    async def status(self, interaction: discord.Interaction):
+        entry = self.active.get(parent_id(interaction))
+        if not isinstance(entry, Session):
+            text = "Čekáme v lobby." if entry else "Hra neběží. Začni přes /lobby."
+        else:
+            game = entry.game
+            p = game.players.get(interaction.user.id)
+            text = f"Naživu **{len(game.occupants())}** • Kód `{game.progress}` • Palivo **{game.rooms[game.exit].data.get('fuel', 0)}/3**"
+            if p and p.alive:
+                place = entry.places.get(p.room)
+                if place and p.id in place.group and place.message:
+                    text += f"\nTvá skupina • {place.thread.mention} • [Ovládání místnosti]({place.message.jump_url})"
+                else:
+                    text += "\nProbíhá přesun."
+            elif p:
+                text += "\nUnikl/a jsi." if p.escaped else "\nJsi mimo hru."
+        await interaction.response.send_message(text, ephemeral=True)
+
+    @app_commands.command(name="labyrinth_cancel", description="Zakladatel nebo správce zruší lobby či partii")
+    @app_commands.guild_only()
+    async def cancel(self, interaction: discord.Interaction):
+        entry = self.active.get(parent_id(interaction))
+        if not entry or (interaction.user.id != entry.host and not interaction.permissions.manage_guild):
+            return await interaction.response.send_message("Hra neběží nebo nejsi zakladatel ani správce.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
+        async with entry.lock:
+            if isinstance(entry, Session):
+                await entry.finish("Partie byla zrušena.")
+            else:
+                await entry.close("Lobby byla zrušena.")
+        await interaction.followup.send("Hotovo.", ephemeral=True)
+
+    @app_commands.command(name="labyrinth_leaderboard", description="Deset nejúspěšnějších hráčů na serveru")
+    @app_commands.guild_only()
+    async def leaderboard(self, interaction: discord.Interaction):
+        try:
+            rows = scores.leaders(interaction.guild_id)
+        except (sqlite3.Error, OSError):
+            log.exception("Nelze načíst žebříček")
+            return await interaction.response.send_message("Úložiště skóre není dostupné.", ephemeral=True)
+        lines = [f"**{i}.** <@{uid}> • {wins}" for i, (uid, wins) in enumerate(rows, 1)]
+        embed = discord.Embed(title="🏆 Labyrinth 2.0 • Výhry", color=0xC49749,
+                              description="\n".join(lines) or "Zatím žádné bodované vítězství.")
+        await interaction.response.send_message(embed=embed)
+
 
 async def setup(bot):
-    await bot.add_cog(LobbyCog(bot))
+    await bot.add_cog(LobbyCog())

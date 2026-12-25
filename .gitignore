@@ -5,3 +5,5 @@ __pycache__/
 .vscode/
 venv/
 .idea/
+.venv/
+data/labyrinth2.sqlite3*

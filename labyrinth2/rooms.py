@@ -32,7 +32,7 @@ ROOMS = {
             "kamenné hlavy se natočily tvým směrem. Působí náhle živě a děsivě. "
             "Na podstavci se odkryl vytesaný číselný symbol."
         ),
-        "spawn_weight": 50,
+        "spawn_weight": 0,  # přesný počet podle velikosti mapy
     },
     "plant_room": {
         "id": "plant_room",
@@ -41,13 +41,19 @@ ROOMS = {
         "spawn_weight": 50,
         "loot_table": ["wood"],
     },
+    "vote_room": {
+        "id": "vote_room",
+        "name": "Poradní síň",
+        "description": "Pod skleněným krytem čeká červené tlačítko. Jednou za hru může svolat všechny živé hráče k hlasování.",
+        "unique": True,
+    },
     "exit_room": {
         "id": "exit_room",
         "name": "Strojovna úniku",
         "description": (
             "Uprostřed místnosti stojí starý rezavý generátor obrostlý kabely. Vedle něj se tyčí "
             "masivní kovové dveře s elektrickým zámkem. Na generátoru svítí červená kontrolka — "
-            "palivová nádrž je prázdná."
+            "čeká na spuštění."
         ),
         "description_lit": (
             "Generátor hučí na plné obrátky a brána je dokořán. Cestu ven ale blokuje "
@@ -65,7 +71,7 @@ def _room_weight(room_id: str) -> int:
 def get_room_data(room_id: str) -> dict:
     return ROOMS.get(room_id, ROOMS["start_room"])
 
-def get_random_room_id(exclude_hub: bool = True) -> str:
+def get_random_room_id() -> str:
     """Vrátí náhodné room_id — vylučuje hub, start_room a unique místnosti."""
     pool = [
         r for r in ROOMS.keys()

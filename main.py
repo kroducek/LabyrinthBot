@@ -1,55 +1,36 @@
-import discord
-import os
+"""Discord bot pro Labyrinth 2.0."""
+
 import logging
+import os
+
+import discord
 from discord.ext import commands
 from dotenv import load_dotenv
 
-# ====== LOAD ENV ======
-load_dotenv()
-TOKEN = os.getenv("DISCORD_TOKEN")
-
-if not TOKEN:
-    print("❌ DISCORD_TOKEN nebyl nalezen v prostředí!")
-    exit(1)
-
-# ====== LOGGING ======
-logging.basicConfig(level=logging.INFO)
-
-# ====== CONFIG ======
-config = {
-    "prefix": os.getenv("PREFIX", "!"),
-}
 
 class LabyrinthBot(commands.Bot):
     def __init__(self):
-        self.config = config
-
-        intents = discord.Intents.default()
-        intents.message_content = True
-        intents.members = True
-
         super().__init__(
-            command_prefix=config['prefix'],
-            intents=intents,
-            help_command=None
+            command_prefix=os.getenv("PREFIX", "!"),
+            intents=discord.Intents.default(),
+            help_command=None,
+            allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
         )
 
     async def setup_hook(self):
-        print("--- 🐾 Načítám Labyrinth ---")
-        try:
-            await self.load_extension('labyrinth2.lobby')
-            print("✅ labyrinth 2.0 (lobby & roll) načten.")
-        except Exception as e:
-            logging.exception("❌ labyrinth 2.0 selhal při načítání:")
-
-        print("🔄 Synchronizuji slash commandy...")
+        # Při chybě načtení nikdy nesynchronizovat prázdný seznam příkazů.
+        await self.load_extension("labyrinth2.lobby")
         synced = await self.tree.sync()
-        print(f"✅ Synced {len(synced)} commandů.")
+        logging.info("Labyrinth 2.0 • synchronizováno %d příkazů", len(synced))
 
     async def on_ready(self):
-        print(f'🚀 LabyrinthBot je online jako {self.user}')
+        logging.info("LabyrinthBot je online jako %s", self.user)
 
-# ====== RUN ======
+
 if __name__ == "__main__":
-    bot = LabyrinthBot()
-    bot.run(TOKEN)
+    load_dotenv()
+    token = os.getenv("DISCORD_TOKEN")
+    if not token:
+        raise SystemExit("V prostředí nebo v .env chybí DISCORD_TOKEN.")
+    logging.basicConfig(level=logging.INFO)
+    LabyrinthBot().run(token)
